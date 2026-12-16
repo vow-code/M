@@ -1,0 +1,21 @@
+type Account { owner: Str, balance: Int }
+
+fn transfer(from: Account, to: Account, amt: Int)
+    uses Database
+    requires amt > 0 and from.balance >= amt
+    ensures from.balance + to.balance == old(from.balance + to.balance)
+{
+    from.balance = from.balance - amt
+    to.balance = to.balance + amt
+    db_save(from)
+    db_save(to)
+}
+
+fn main() uses Database, Console {
+    let asha = Account("Asha", 500)
+    let ravi = Account("Ravi", 100)
+    transfer(asha, ravi, 200)
+    print(asha)
+    print(ravi)
+    transfer(asha, ravi, 1000)   // breaks the 'requires' rule on purpose
+}
