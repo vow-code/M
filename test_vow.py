@@ -52,5 +52,21 @@ class VowTests(unittest.TestCase):
                'fn f(c: C) { g(c.b) } fn main() { f(C(B(1))) }')
         self.assertEqual(run(src)[0], ["mutation"])
 
+    def test_type_errors_found_before_running(self):
+        src = 'fn f() { let x = 1 + "a" } fn main() uses Console { print(1) }'
+        self.assertEqual(run(src), (["type"], []))
+
+    def test_wrong_argument_type(self):
+        self.assertEqual(run('fn f(x: Int) { } fn main() { f("a") }')[0], ["type"])
+
+    def test_every_path_must_return(self):
+        self.assertEqual(run('fn f(x: Int) -> Int { if x > 0 { return 1 } } fn main() { }')[0], ["type"])
+
+    def test_void_call_has_no_value(self):
+        self.assertEqual(run('fn f() { } fn main() { let x = f() }')[0], ["type"])
+
+    def test_block_names_stay_inside(self):
+        self.assertEqual(run('fn main() uses Console { if true { let x = 1 } print(x) }')[0], ["name"])
+
 if __name__ == "__main__":
     unittest.main()

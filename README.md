@@ -13,9 +13,9 @@ The last line of bank.vow breaks a rule on purpose, so it ends with a contract e
 - `requires`, `ensures`, `old()`, `result` (checked while the program runs)
 - `uses` effects (checked before the program runs). Built-ins: `print` (Console), `db_save` (Database, simulated)
 - `mut`: a function can change a record only through a `mut` parameter (direct writes are rejected before running, writes through another name while running)
+- Static types: type and name errors are reported before anything runs
 - No null values
 
 ## Not yet
-- Static type checking: types are checked only while running
 - No rollback when `ensures` fails; the program just stops
 - No modules, lists, concurrency or compiler

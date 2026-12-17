@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Vow v0: a tiny language with checked contracts and visible side effects."""
-import copy, json, re, sys
+import copy, json, operator, re, sys
 
 class VowError(Exception):
     def __init__(self, kind, msg, line):
@@ -175,48 +175,160 @@ def walk(node):
     elif isinstance(node, list):
         for child in node: yield from walk(child)
 
-def check(types, fns):
-    errors = []
-    known = {"Int", "Str", "Bool"} | set(types)
-    for name, fields in types.items():
-        for _, t in fields:
-            if t not in known: errors.append(VowError("type", f"unknown type '{t}' in {name}", 1))
-    for name, f in fns.items():
+class Checker:
+    """Works out the type of every expression before the program runs."""
+    def __init__(self, types, fns):
+        self.types, self.fns, self.errors = types, fns, []
+
+    def error(self, kind, msg, line):
+        self.errors.append(VowError(kind, msg, line))
+
+    def require(self, expr, want, what, scope):
+        got = self.infer(expr, scope, want)
+        if got and want and got != want:
+            self.error("type", f"{what} must be {want}, got {got}", expr[1])
+
+    def known(self, t, line):
+        if t not in {"Int", "Str", "Bool"} and t not in self.types:
+            self.error("type", f"unknown type '{t}'", line)
+
+    def run(self):
+        for name, fields in self.types.items():
+            if len(dict(fields)) != len(fields): self.error("name", f"{name} repeats a field", 1)
+            for _, t in fields: self.known(t, 1)
+        for name, f in self.fns.items():
+            self.function(name, f)
+        if "main" not in self.fns:
+            self.error("name", "no 'main' function", 1)
+        elif self.fns["main"]["params"]:
+            self.error("type", "'main' takes no parameters", self.fns["main"]["line"])
+        return self.errors
+
+    def function(self, name, f):
+        self.name, self.fn = name, f
         for t in [t for _, t in f["params"]] + ([f["ret"]] if f["ret"] else []):
-            if t not in known: errors.append(VowError("type", f"unknown type '{t}'", f["line"]))
-        readonly = {p for p, _ in f["params"]} - f["muts"]
-        for node in walk(f["body"]):
-            if node[0] != "assign" or node[2][0] != "get": continue
-            root = node[2]
-            while root[0] == "get": root = root[2]
-            if root[0] == "var_ref" and root[2] in readonly:
-                errors.append(VowError("mutation", f"{name} changes '{root[2]}'; declare it 'mut {root[2]}'", node[1]))
-        sections = [(f["body"], f["uses"], "body"),
-                    ([e for _, e in f["requires"]], set(), "requires"),
-                    ([e for _, e in f["ensures"]], set(), "ensures")]
-        for code, allowed, where in sections:
-            for node in walk(code):
-                if node[0] != "call": continue
-                _, line, callee, args = node
-                if callee in fns: arity, effects = len(fns[callee]["params"]), fns[callee]["uses"]
-                elif callee in types: arity, effects = len(types[callee]), set()
-                elif callee in BUILTINS: arity, effects = BUILTINS[callee]
+            self.known(t, f["line"])
+        if len(dict(f["params"])) != len(f["params"]):
+            self.error("name", f"{name} repeats a parameter", f["line"])
+        scope = {p: (t, False) for p, t in f["params"]}   # name -> (type, is_var)
+        self.where, self.allowed = "requires", set()
+        for at, cond in f["requires"]: self.require(cond, "Bool", "requires", scope)
+        self.where, self.allowed = "body", f["uses"]
+        self.block(f["body"], scope)
+        if f["ret"] and not self.returns(f["body"]):
+            self.error("type", f"{name} must return {f['ret']} on every path", f["line"])
+        self.where, self.allowed = "ensures", set()
+        post = dict(scope)
+        if f["ret"]: post["result"] = (f["ret"], False)
+        for at, cond in f["ensures"]: self.require(cond, "Bool", "ensures", post)
+
+    def returns(self, stmts):
+        return any(s[0] == "return" or (s[0] == "if" and self.returns(s[3]) and self.returns(s[4]))
+                   for s in stmts)
+
+    def block(self, stmts, outer):
+        scope = dict(outer)
+        for s in stmts:
+            tag, line = s[0], s[1]
+            if tag in ("let", "var"):
+                if s[2] in scope: self.error("name", f"'{s[2]}' is already defined", line)
+                scope[s[2]] = (self.infer(s[3], scope), tag == "var")
+            elif tag == "assign":
+                self.assign(s[2], s[3], scope, line)
+            elif tag == "if":
+                self.require(s[2], "Bool", "if condition", scope)
+                self.block(s[3], scope); self.block(s[4], scope)
+            elif tag == "while":
+                self.require(s[2], "Bool", "while condition", scope)
+                self.block(s[3], scope)
+            elif tag == "return":
+                want = self.fn["ret"]
+                if s[2] is None:
+                    if want: self.error("type", f"{self.name} must return {want}", line)
+                elif not want:
+                    self.error("type", f"{self.name} declares no return type", line)
                 else:
-                    errors.append(VowError("name", f"unknown function '{callee}'", line)); continue
-                if len(args) != arity:
-                    errors.append(VowError("type", f"'{callee}' takes {arity} argument(s), got {len(args)}", line))
-                if where != "body" and callee in fns and fns[callee]["muts"]:
-                    errors.append(VowError("mutation", f"contracts cannot call '{callee}', it changes its arguments", line))
-                if callee == "old" and where != "ensures":
-                    errors.append(VowError("name", "old() is only allowed in ensures", line))
-                for eff in sorted(effects - allowed):
-                    fix = f"add 'uses {eff}' to {name}" if where == "body" else "contracts must be side-effect free"
-                    errors.append(VowError("effect", f"'{callee}' uses {eff}; {fix}", line))
-    if "main" not in fns:
-        errors.append(VowError("name", "no 'main' function", 1))
-    elif fns["main"]["params"]:
-        errors.append(VowError("type", "'main' takes no parameters", fns["main"]["line"]))
-    return errors
+                    self.require(s[2], want, f"return value of {self.name}", scope)
+            else:
+                self.infer(s[2], scope, void_ok=True)
+
+    def assign(self, target, value, scope, line):
+        if target[0] == "var_ref":
+            n = target[2]
+            if n not in scope or not scope[n][1]:
+                self.error("name", f"'{n}' is not a 'var', so it cannot change", line)
+            self.require(value, scope.get(n, (None,))[0], n, scope)
+            return
+        self.require(value, self.infer(target, scope), target[3], scope)
+        root = target
+        while root[0] == "get": root = root[2]
+        readonly = {p for p, _ in self.fn["params"]} - self.fn["muts"]
+        if root[0] == "var_ref" and root[2] in readonly:
+            self.error("mutation", f"{self.name} changes '{root[2]}'; declare it 'mut {root[2]}'", line)
+
+    def infer(self, e, scope, want=None, void_ok=False):
+        """Return the type of e, or None if it is already known to be wrong."""
+        tag, line = e[0], e[1]
+        if tag == "lit": return {int: "Int", str: "Str", bool: "Bool"}[type(e[2])]
+        if tag == "var_ref":
+            if e[2] not in scope:
+                self.error("name", f"unknown name '{e[2]}'", line); return None
+            return scope[e[2]][0]
+        if tag == "get":
+            t = self.infer(e[2], scope)
+            if t is None: return None
+            fields = dict(self.types.get(t, []))
+            if e[3] not in fields:
+                self.error("type", f"{t} has no field '{e[3]}'", line); return None
+            return fields[e[3]]
+        if tag == "not":
+            self.require(e[2], "Bool", "'not' operand", scope); return "Bool"
+        if tag == "call":
+            return self.call(e, scope, void_ok)
+        op, left, right = e[2], e[3], e[4]
+        if op in ("and", "or"):
+            self.require(left, "Bool", f"'{op}' operand", scope)
+            self.require(right, "Bool", f"'{op}' operand", scope)
+            return "Bool"
+        t = self.infer(left, scope)
+        if op in ("==", "!="):
+            self.require(right, t, f"right side of '{op}'", scope); return "Bool"
+        operand = "Str" if op == "+" and t == "Str" else "Int"
+        if t and t != operand:
+            self.error("type", f"left side of '{op}' must be {operand}, got {t}", line)
+        self.require(right, operand, f"right side of '{op}'", scope)
+        return "Bool" if op in ("<", "<=", ">", ">=") else operand
+
+    def call(self, e, scope, void_ok):
+        _, line, callee, args = e
+        params, result, effects = None, None, set()
+        if callee in self.fns:
+            f = self.fns[callee]
+            params, result, effects = [t for _, t in f["params"]], f["ret"], f["uses"]
+            if self.where != "body" and f["muts"]:
+                self.error("mutation", f"contracts cannot call '{callee}', it changes its arguments", line)
+        elif callee in self.types:
+            params, result = [t for _, t in self.types[callee]], callee
+        elif callee in BUILTINS:
+            arity, effects = BUILTINS[callee]
+            params = [None] * arity
+        else:
+            self.error("name", f"unknown function '{callee}'", line)
+            return None
+        if len(args) != len(params):
+            self.error("type", f"'{callee}' takes {len(params)} argument(s), got {len(args)}", line)
+            return result
+        got = [self.require(a, t, f"argument {i + 1} of {callee}", scope) if t else self.infer(a, scope)
+               for i, (a, t) in enumerate(zip(args, params))]
+        if callee == "old":
+            if self.where != "ensures": self.error("name", "old() is only allowed in ensures", line)
+            return got[0]
+        for eff in sorted(effects - self.allowed):
+            fix = f"add 'uses {eff}' to {self.name}" if self.where == "body" else "contracts must be side-effect free"
+            self.error("effect", f"'{callee}' uses {eff}; {fix}", line)
+        if result is None and not void_ok:
+            self.error("type", f"'{callee}' returns no value", line)
+        return result
 
 # ---------- interpreter ----------
 class Record:
@@ -235,15 +347,6 @@ def read_only(v):
 def show(v):
     return ("true" if v else "false") if type(v) is bool else str(v)
 
-def type_of(v):
-    if isinstance(v, Record): return v.type
-    return {int: "Int", str: "Str", bool: "Bool", type(None): "nothing"}[type(v)]
-
-def expect(v, t, what, line):
-    if type_of(v) != t:
-        raise VowError("type", f"{what} must be {t}, got {type_of(v)}", line)
-    return v
-
 class Interp:
     def __init__(self, types, fns, out=print):
         self.types, self.fns, self.out = types, fns, out
@@ -252,19 +355,17 @@ class Interp:
         if name == "print": self.out(show(args[0])); return None
         if name == "db_save": self.out(f"[db] saved {show(args[0])}"); return None
         if name in self.types:
-            return Record(name, {f: expect(a, t, f"{name}.{f}", line)
-                                 for (f, t), a in zip(self.types[name], args)})
+            return Record(name, {f: a for (f, _), a in zip(self.types[name], args)})
         f = self.fns[name]
         env = {}
-        for (p, t), a in zip(f["params"], args):
-            expect(a, t, f"argument '{p}' of {name}", line)
+        for (p, _), a in zip(f["params"], args):
             if p not in f["muts"]:
                 a = read_only(a)
             elif isinstance(a, Record) and a.readonly:
                 raise VowError("mutation", f"{name} needs to change '{p}', but the caller only has read access", line)
             env[p] = (a, False)
         for at, cond in f["requires"]:
-            if not expect(self.eval(cond, env), "Bool", "requires", at):
+            if not self.eval(cond, env):
                 raise VowError("contract", f"requires failed in {name} (called from line {line})", at)
         # snapshot every old(...) before the body can change anything
         olds = {id(n): copy.deepcopy(self.eval(n[3][0], env))
@@ -275,49 +376,35 @@ class Interp:
             self.run(f["body"], dict(env))
         except Return as r:
             result = r.value
-        if f["ret"]: expect(result, f["ret"], f"return value of {name}", f["line"])
-        elif result is not None: raise VowError("type", f"{name} declares no return type", f["line"])
         for at, cond in f["ensures"]:
             post = {**entry, "result": (result, False)}
-            if not expect(self.eval(cond, post, olds), "Bool", "ensures", at):
+            if not self.eval(cond, post, olds):
                 raise VowError("contract", f"ensures failed in {name}", at)
         return result
 
     def run(self, stmts, env):
-        local = set()
-        inner = env
         for s in stmts:
             tag, line = s[0], s[1]
             if tag in ("let", "var"):
-                if s[2] in inner: raise VowError("name", f"'{s[2]}' is already defined", line)
-                value = self.eval(s[3], inner)
-                if value is None: raise VowError("type", "there is no value to bind", line)
-                inner[s[2]] = (value, tag == "var"); local.add(s[2])
+                env[s[2]] = (self.eval(s[3], env), tag == "var")
             elif tag == "assign":
-                target, value = s[2], self.eval(s[3], inner)
+                target, value = s[2], self.eval(s[3], env)
                 if target[0] == "var_ref":
-                    n = target[2]
-                    if n not in inner or not inner[n][1]:
-                        raise VowError("name", f"'{n}' is not a 'var', so it cannot change", line)
-                    expect(value, type_of(inner[n][0]), n, line)
-                    inner[n] = (value, True)
+                    env[target[2]] = (value, True)
                 else:
-                    record = self.eval(target[2], inner)
-                    self.eval(target, inner)  # field must exist
+                    record = self.eval(target[2], env)
                     if record.readonly:
                         raise VowError("mutation", f"this {record.type} is read-only here", line)
-                    expect(value, type_of(record.fields[target[3]]), target[3], line)
                     record.fields[target[3]] = value
             elif tag == "if":
-                branch = s[3] if expect(self.eval(s[2], inner), "Bool", "if condition", line) else s[4]
-                self.block(branch, inner)
+                self.block(s[3] if self.eval(s[2], env) else s[4], env)
             elif tag == "while":
-                while expect(self.eval(s[2], inner), "Bool", "while condition", line):
-                    self.block(s[3], inner)
+                while self.eval(s[2], env):
+                    self.block(s[3], env)
             elif tag == "return":
-                raise Return(None if s[2] is None else self.eval(s[2], inner))
+                raise Return(None if s[2] is None else self.eval(s[2], env))
             else:
-                self.eval(s[2], inner)
+                self.eval(s[2], env)
 
     def block(self, stmts, env):
         """Run a nested block: new names stay inside, changes to outer vars stay."""
@@ -331,41 +418,32 @@ class Interp:
         tag, line = e[0], e[1]
         ev = lambda x: self.eval(x, env, olds)
         if tag == "lit": return e[2]
-        if tag == "var_ref":
-            if e[2] not in env: raise VowError("name", f"unknown name '{e[2]}'", line)
-            return env[e[2]][0]
+        if tag == "var_ref": return env[e[2]][0]
         if tag == "get":
             r = ev(e[2])
-            if not isinstance(r, Record) or e[3] not in r.fields:
-                raise VowError("type", f"{type_of(r)} has no field '{e[3]}'", line)
             v = r.fields[e[3]]
             return read_only(v) if r.readonly else v
-        if tag == "not": return not expect(ev(e[2]), "Bool", "'not' operand", line)
+        if tag == "not": return not ev(e[2])
         if tag == "call":
             if e[2] == "old": return olds[id(e)]
             return self.call(e[2], [ev(a) for a in e[3]], line)
         op, a = e[2], ev(e[3])
-        if op in ("and", "or"):
-            expect(a, "Bool", f"'{op}' operand", line)
-            if a == (op == "or"): return a
-            return expect(ev(e[4]), "Bool", f"'{op}' operand", line)
+        if op == "and": return a and ev(e[4])
+        if op == "or": return a or ev(e[4])
         b = ev(e[4])
-        if op in ("==", "!="):
-            expect(b, type_of(a), f"right side of '{op}'", line)
-            return (a == b) == (op == "==")
-        want = "Str" if op == "+" and type_of(a) == "Str" else "Int"
-        expect(a, want, f"left side of '{op}'", line); expect(b, want, f"right side of '{op}'", line)
         if op == "/":
             if b == 0: raise VowError("math", "division by zero", line)
             return a // b
-        return {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "<": lambda: a < b,
-                "<=": lambda: a <= b, ">": lambda: a > b, ">=": lambda: a >= b}[op]()
+        return OPERATORS[op](a, b)
+
+OPERATORS = {"+": operator.add, "-": operator.sub, "*": operator.mul, "==": operator.eq, "!=": operator.ne,
+             "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 
 def run_source(src, out=print):
     """Return a list of errors; empty means the program ran cleanly."""
     try:
         types, fns = Parser(src).program()
-        errors = check(types, fns)
+        errors = Checker(types, fns).run()
         if errors: return errors
         Interp(types, fns, out).call("main", [], fns["main"]["line"])
     except VowError as e:
