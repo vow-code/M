@@ -8,8 +8,8 @@ class VowError(Exception):
         self.kind, self.msg, self.line = kind, msg, line
 
 TOKEN = re.compile(r'(?P<ws>[ \t\r]+|//[^\n]*)|(?P<nl>\n)|(?P<int>\d+)|(?P<str>"[^"\n]*")'
-                   r'|(?P<name>[A-Za-z_]\w*)|(?P<op>->|==|!=|<=|>=|[-+*/<>=(){},:.])')
-KEYWORDS = set("fn type uses requires ensures mut let var if else while return and or not true false".split())
+                   r'|(?P<name>[A-Za-z_]\w*)|(?P<op>->|==|!=|<=|>=|[-+*/<>=(){},:.\[\]])')
+KEYWORDS = set("fn type uses requires ensures mut let var if else while for in return and or not true false".split())
 
 def lex(src):
     out, line, pos = [], 1, 0
@@ -63,9 +63,17 @@ class Parser:
                 break
         return items
 
+    def type_name(self):
+        n = self.name()
+        if n != "List":
+            return n
+        self.need("[")
+        inner = self.type_name(); self.need("]")
+        return f"List[{inner}]"
+
     def field(self):
         n = self.name(); self.need(":")
-        return (n, self.name())
+        return (n, self.type_name())
 
     def param(self, muts):
         mutable = self.eat("mut")
@@ -85,7 +93,7 @@ class Parser:
                 n = self.name(); self.need("(")
                 muts = set()
                 params = self.seq(lambda: self.param(muts), ")")
-                ret = self.name() if self.eat("->") else None
+                ret = self.type_name() if self.eat("->") else None
                 uses, req, ens = set(), [], []
                 while True:
                     at = self.line()
@@ -113,8 +121,13 @@ class Parser:
         line = self.line()
         if self.peek() in ("let", "var"):
             kind = self.peek(); self.i += 1
-            n = self.name(); self.need("=")
-            return (kind, line, n, self.expr())
+            n = self.name()
+            declared = self.type_name() if self.eat(":") else None
+            self.need("=")
+            return (kind, line, n, self.expr(), declared)
+        if self.eat("for"):
+            n = self.name(); self.need("in")
+            return ("for", line, n, self.expr(), self.block())
         if self.eat("if"):
             cond, then = self.expr(), self.block()
             other = []
@@ -146,8 +159,12 @@ class Parser:
         if self.eat("not"): return ("not", line, self.unary())
         if self.eat("-"): return ("bin", line, "-", ("lit", line, 0), self.unary())
         e = self.atom()
-        while self.eat("."):
-            e = ("get", line, e, self.name())
+        while self.peek() in (".", "["):
+            if self.eat("."):
+                e = ("get", line, e, self.name())
+            else:
+                self.need("[")
+                e = ("index", line, e, self.expr()); self.need("]")
         return e
 
     def atom(self):
@@ -155,6 +172,8 @@ class Parser:
         if self.eat("("):
             e = self.expr(); self.need(")")
             return e
+        if self.eat("["):
+            return ("list", line, self.seq(self.expr, "]"))
         if self.eat("true"): return ("lit", line, True)
         if self.eat("false"): return ("lit", line, False)
         if kind == "int": self.i += 1; return ("lit", line, int(text))
@@ -165,7 +184,7 @@ class Parser:
         return ("var_ref", line, n)
 
 # ---------- static checks: run before any code does ----------
-BUILTINS = {"print": (1, {"Console"}), "db_save": (1, {"Database"}), "old": (1, set())}
+BUILTINS = {"len": (1, set()), "range": (1, set()), "print": (1, {"Console"}), "db_save": (1, {"Database"}), "old": (1, set())}
 
 def walk(node):
     if isinstance(node, tuple):
@@ -189,6 +208,8 @@ class Checker:
             self.error("type", f"{what} must be {want}, got {got}", expr[1])
 
     def known(self, t, line):
+        while t.startswith("List["):
+            t = t[5:-1]
         if t not in {"Int", "Str", "Bool"} and t not in self.types:
             self.error("type", f"unknown type '{t}'", line)
 
@@ -232,7 +253,18 @@ class Checker:
             tag, line = s[0], s[1]
             if tag in ("let", "var"):
                 if s[2] in scope: self.error("name", f"'{s[2]}' is already defined", line)
-                scope[s[2]] = (self.infer(s[3], scope), tag == "var")
+                declared = s[4]
+                if declared:
+                    self.known(declared, line)
+                    self.require(s[3], declared, s[2], scope)
+                scope[s[2]] = (declared or self.infer(s[3], scope), tag == "var")
+            elif tag == "for":
+                if s[2] in scope: self.error("name", f"'{s[2]}' is already defined", line)
+                t = self.infer(s[3], scope)
+                if t and not t.startswith("List["):
+                    self.error("type", f"'for' needs a List, got {t}", line)
+                    t = None
+                self.block(s[4], {**scope, s[2]: (t and t[5:-1], False)})
             elif tag == "assign":
                 self.assign(s[2], s[3], scope, line)
             elif tag == "if":
@@ -261,7 +293,7 @@ class Checker:
             return
         self.require(value, self.infer(target, scope), target[3], scope)
         root = target
-        while root[0] == "get": root = root[2]
+        while root[0] in ("get", "index"): root = root[2]
         readonly = {p for p, _ in self.fn["params"]} - self.fn["muts"]
         if root[0] == "var_ref" and root[2] in readonly:
             self.error("mutation", f"{self.name} changes '{root[2]}'; declare it 'mut {root[2]}'", line)
@@ -281,6 +313,21 @@ class Checker:
             if e[3] not in fields:
                 self.error("type", f"{t} has no field '{e[3]}'", line); return None
             return fields[e[3]]
+        if tag == "list":
+            item = want[5:-1] if want and want.startswith("List[") else None
+            for x in e[2]:
+                if item: self.require(x, item, "list item", scope)
+                else: item = self.infer(x, scope)
+            if not item:
+                if not e[2]: self.error("type", "cannot tell the type of [], write it as 'let x: List[Int] = []'", line)
+                return None
+            return f"List[{item}]"
+        if tag == "index":
+            t = self.infer(e[2], scope)
+            self.require(e[3], "Int", "list index", scope)
+            if t and not t.startswith("List["):
+                self.error("type", f"cannot index {t}", line); return None
+            return t and t[5:-1]
         if tag == "not":
             self.require(e[2], "Bool", "'not' operand", scope); return "Bool"
         if tag == "call":
@@ -290,10 +337,11 @@ class Checker:
             self.require(left, "Bool", f"'{op}' operand", scope)
             self.require(right, "Bool", f"'{op}' operand", scope)
             return "Bool"
-        t = self.infer(left, scope)
+        t = self.infer(left, scope, want if op == "+" else None)
         if op in ("==", "!="):
             self.require(right, t, f"right side of '{op}'", scope); return "Bool"
-        operand = "Str" if op == "+" and t == "Str" else "Int"
+        joinable = t == "Str" or (t or "").startswith("List[")
+        operand = t if op == "+" and joinable else "Int"
         if t and t != operand:
             self.error("type", f"left side of '{op}' must be {operand}, got {t}", line)
         self.require(right, operand, f"right side of '{op}'", scope)
@@ -320,6 +368,13 @@ class Checker:
             return result
         got = [self.require(a, t, f"argument {i + 1} of {callee}", scope) if t else self.infer(a, scope)
                for i, (a, t) in enumerate(zip(args, params))]
+        if callee == "range":
+            if got[0] and got[0] != "Int": self.error("type", f"range needs an Int, got {got[0]}", line)
+            return "List[Int]"
+        if callee == "len":
+            if got[0] and got[0] != "Str" and not got[0].startswith("List["):
+                self.error("type", f"len needs a List or Str, got {got[0]}", line)
+            return "Int"
         if callee == "old":
             if self.where != "ensures": self.error("name", "old() is only allowed in ensures", line)
             return got[0]
@@ -342,9 +397,11 @@ class Return(Exception):
 
 def read_only(v):
     """A view of the same record that cannot be used to change it."""
+    if isinstance(v, tuple): return tuple(read_only(x) for x in v)
     return Record(v.type, v.fields, True) if isinstance(v, Record) else v
 
 def show(v):
+    if isinstance(v, tuple): return "[" + ", ".join(show(x) for x in v) + "]"
     return ("true" if v else "false") if type(v) is bool else str(v)
 
 class Interp:
@@ -352,6 +409,8 @@ class Interp:
         self.types, self.fns, self.out = types, fns, out
 
     def call(self, name, args, line):
+        if name == "len": return len(args[0])
+        if name == "range": return tuple(range(args[0]))
         if name == "print": self.out(show(args[0])); return None
         if name == "db_save": self.out(f"[db] saved {show(args[0])}"); return None
         if name in self.types:
@@ -401,6 +460,13 @@ class Interp:
             elif tag == "while":
                 while self.eval(s[2], env):
                     self.block(s[3], env)
+            elif tag == "for":
+                for item in self.eval(s[3], env):
+                    child = {**env, s[2]: (item, False)}
+                    try:
+                        self.run(s[4], child)
+                    finally:
+                        for k in env: env[k] = child[k]
             elif tag == "return":
                 raise Return(None if s[2] is None else self.eval(s[2], env))
             else:
@@ -423,6 +489,12 @@ class Interp:
             r = ev(e[2])
             v = r.fields[e[3]]
             return read_only(v) if r.readonly else v
+        if tag == "list": return tuple(ev(x) for x in e[2])
+        if tag == "index":
+            items, i = ev(e[2]), ev(e[3])
+            if not 0 <= i < len(items):
+                raise VowError("index", f"index {i} is outside a list of length {len(items)}", line)
+            return items[i]
         if tag == "not": return not ev(e[2])
         if tag == "call":
             if e[2] == "old": return olds[id(e)]

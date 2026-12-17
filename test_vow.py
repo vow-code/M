@@ -68,5 +68,20 @@ class VowTests(unittest.TestCase):
     def test_block_names_stay_inside(self):
         self.assertEqual(run('fn main() uses Console { if true { let x = 1 } print(x) }')[0], ["name"])
 
+    def test_for_and_append(self):
+        src = ('fn main() uses Console { var out: List[Int] = [] '
+               'for i in range(3) { out = out + [i * i] } print(out) print(len(out)) }')
+        self.assertEqual(run(src), ([], ["[0, 1, 4]", "3"]))
+
+    def test_mixed_list_rejected(self):
+        self.assertEqual(run('fn main() { let x = [1, "a"] }')[0], ["type"])
+
+    def test_index_out_of_range(self):
+        self.assertEqual(run('fn main() { let x = [1] let y = x[1] }')[0], ["index"])
+
+    def test_records_in_read_only_list(self):
+        src = 'type B { v: Int } fn f(bs: List[B]) { for b in bs { b.v = 2 } } fn main() { f([B(1)]) }'
+        self.assertEqual(run(src)[0], ["mutation"])
+
 if __name__ == "__main__":
     unittest.main()
