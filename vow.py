@@ -9,7 +9,7 @@ class VowError(Exception):
 
 TOKEN = re.compile(r'(?P<ws>[ \t\r]+|//[^\n]*)|(?P<nl>\n)|(?P<int>\d+)|(?P<str>"[^"\n]*")'
                    r'|(?P<name>[A-Za-z_]\w*)|(?P<op>->|==|!=|<=|>=|[-+*/<>=(){},:.])')
-KEYWORDS = set("fn type uses requires ensures let var if else while return and or not true false".split())
+KEYWORDS = set("fn type uses requires ensures mut let var if else while return and or not true false".split())
 
 def lex(src):
     out, line, pos = [], 1, 0
@@ -67,6 +67,12 @@ class Parser:
         n = self.name(); self.need(":")
         return (n, self.name())
 
+    def param(self, muts):
+        mutable = self.eat("mut")
+        p = self.field()
+        if mutable: muts.add(p[0])
+        return p
+
     def program(self):
         types, fns = {}, {}
         while self.t[self.i][0] != "eof":
@@ -77,7 +83,8 @@ class Parser:
             else:
                 self.need("fn")
                 n = self.name(); self.need("(")
-                params = self.seq(self.field, ")")
+                muts = set()
+                params = self.seq(lambda: self.param(muts), ")")
                 ret = self.name() if self.eat("->") else None
                 uses, req, ens = set(), [], []
                 while True:
@@ -88,7 +95,7 @@ class Parser:
                     elif self.eat("requires"): req.append((at, self.expr()))
                     elif self.eat("ensures"): ens.append((at, self.expr()))
                     else: break
-                table, value = fns, dict(line=line, params=params, ret=ret, uses=uses,
+                table, value = fns, dict(line=line, params=params, muts=muts, ret=ret, uses=uses,
                                          requires=req, ensures=ens, body=self.block())
             if n in types or n in fns or n in BUILTINS:
                 raise VowError("name", f"'{n}' is already defined", line)
@@ -177,6 +184,13 @@ def check(types, fns):
     for name, f in fns.items():
         for t in [t for _, t in f["params"]] + ([f["ret"]] if f["ret"] else []):
             if t not in known: errors.append(VowError("type", f"unknown type '{t}'", f["line"]))
+        readonly = {p for p, _ in f["params"]} - f["muts"]
+        for node in walk(f["body"]):
+            if node[0] != "assign" or node[2][0] != "get": continue
+            root = node[2]
+            while root[0] == "get": root = root[2]
+            if root[0] == "var_ref" and root[2] in readonly:
+                errors.append(VowError("mutation", f"{name} changes '{root[2]}'; declare it 'mut {root[2]}'", node[1]))
         sections = [(f["body"], f["uses"], "body"),
                     ([e for _, e in f["requires"]], set(), "requires"),
                     ([e for _, e in f["ensures"]], set(), "ensures")]
@@ -191,6 +205,8 @@ def check(types, fns):
                     errors.append(VowError("name", f"unknown function '{callee}'", line)); continue
                 if len(args) != arity:
                     errors.append(VowError("type", f"'{callee}' takes {arity} argument(s), got {len(args)}", line))
+                if where != "body" and callee in fns and fns[callee]["muts"]:
+                    errors.append(VowError("mutation", f"contracts cannot call '{callee}', it changes its arguments", line))
                 if callee == "old" and where != "ensures":
                     errors.append(VowError("name", "old() is only allowed in ensures", line))
                 for eff in sorted(effects - allowed):
@@ -204,12 +220,17 @@ def check(types, fns):
 
 # ---------- interpreter ----------
 class Record:
-    def __init__(self, type_name, fields): self.type, self.fields = type_name, fields
+    def __init__(self, type_name, fields, readonly=False):
+        self.type, self.fields, self.readonly = type_name, fields, readonly
     def __eq__(self, o): return isinstance(o, Record) and (self.type, self.fields) == (o.type, o.fields)
     def __str__(self): return f"{self.type}({', '.join(f'{k}: {show(v)}' for k, v in self.fields.items())})"
 
 class Return(Exception):
     def __init__(self, value): self.value = value
+
+def read_only(v):
+    """A view of the same record that cannot be used to change it."""
+    return Record(v.type, v.fields, True) if isinstance(v, Record) else v
 
 def show(v):
     return ("true" if v else "false") if type(v) is bool else str(v)
@@ -234,8 +255,14 @@ class Interp:
             return Record(name, {f: expect(a, t, f"{name}.{f}", line)
                                  for (f, t), a in zip(self.types[name], args)})
         f = self.fns[name]
-        env = {p: (expect(a, t, f"argument '{p}' of {name}", line), False)
-               for (p, t), a in zip(f["params"], args)}
+        env = {}
+        for (p, t), a in zip(f["params"], args):
+            expect(a, t, f"argument '{p}' of {name}", line)
+            if p not in f["muts"]:
+                a = read_only(a)
+            elif isinstance(a, Record) and a.readonly:
+                raise VowError("mutation", f"{name} needs to change '{p}', but the caller only has read access", line)
+            env[p] = (a, False)
         for at, cond in f["requires"]:
             if not expect(self.eval(cond, env), "Bool", "requires", at):
                 raise VowError("contract", f"requires failed in {name} (called from line {line})", at)
@@ -277,6 +304,8 @@ class Interp:
                 else:
                     record = self.eval(target[2], inner)
                     self.eval(target, inner)  # field must exist
+                    if record.readonly:
+                        raise VowError("mutation", f"this {record.type} is read-only here", line)
                     expect(value, type_of(record.fields[target[3]]), target[3], line)
                     record.fields[target[3]] = value
             elif tag == "if":
@@ -309,7 +338,8 @@ class Interp:
             r = ev(e[2])
             if not isinstance(r, Record) or e[3] not in r.fields:
                 raise VowError("type", f"{type_of(r)} has no field '{e[3]}'", line)
-            return r.fields[e[3]]
+            v = r.fields[e[3]]
+            return read_only(v) if r.readonly else v
         if tag == "not": return not expect(ev(e[2]), "Bool", "'not' operand", line)
         if tag == "call":
             if e[2] == "old": return olds[id(e)]

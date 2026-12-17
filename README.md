@@ -12,10 +12,10 @@ The last line of bank.vow breaks a rule on purpose, so it ends with a contract e
 - `fn`, `type`, `let`, `var`, `if`/`else`, `while`, `return`; Int, Str, Bool, records
 - `requires`, `ensures`, `old()`, `result` (checked while the program runs)
 - `uses` effects (checked before the program runs). Built-ins: `print` (Console), `db_save` (Database, simulated)
+- `mut`: a function can change a record only through a `mut` parameter (direct writes are rejected before running, writes through another name while running)
 - No null values
 
 ## Not yet
 - Static type checking: types are checked only while running
-- Changing a record's fields is not shown in a function's signature
 - No rollback when `ensures` fails; the program just stops
 - No modules, lists, concurrency or compiler

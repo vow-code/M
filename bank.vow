@@ -1,6 +1,6 @@
 type Account { owner: Str, balance: Int }
 
-fn transfer(from: Account, to: Account, amt: Int)
+fn transfer(mut from: Account, mut to: Account, amt: Int)
     uses Database
     requires amt > 0 and from.balance >= amt
     ensures from.balance + to.balance == old(from.balance + to.balance)

@@ -20,7 +20,7 @@ class VowTests(unittest.TestCase):
         self.assertEqual(run('fn f(x: Int) requires x > 0 { } fn main() { f(0) }')[0], ["contract"])
 
     def test_ensures_with_old(self):
-        src = 'type B { v: Int } fn f(b: B) ensures b.v == old(b.v) { b.v = b.v + 1 } fn main() { f(B(1)) }'
+        src = 'type B { v: Int } fn f(mut b: B) ensures b.v == old(b.v) { b.v = b.v + 1 } fn main() { f(B(1)) }'
         self.assertEqual(run(src)[0], ["contract"])
 
     def test_missing_return(self):
@@ -34,6 +34,23 @@ class VowTests(unittest.TestCase):
 
     def test_var_updates_inside_if(self):
         self.assertEqual(run('fn main() uses Console { var x = 1 if true { x = 2 } print(x) }')[1], ["2"])
+
+    def test_mut_required_before_running(self):
+        src = 'type B { v: Int } fn f(b: B) { b.v = 2 } fn main() uses Console { print(1) }'
+        self.assertEqual(run(src), (["mutation"], []))
+
+    def test_mut_changes_callers_record(self):
+        src = 'type B { v: Int } fn f(mut b: B) { b.v = 2 } fn main() uses Console { let b = B(1) f(b) print(b.v) }'
+        self.assertEqual(run(src), ([], ["2"]))
+
+    def test_alias_cannot_bypass_mut(self):
+        src = 'type B { v: Int } fn f(b: B) { let c = b c.v = 2 } fn main() { f(B(1)) }'
+        self.assertEqual(run(src)[0], ["mutation"])
+
+    def test_nested_record_is_read_only(self):
+        src = ('type B { v: Int } type C { b: B } fn g(mut b: B) { b.v = 2 } '
+               'fn f(c: C) { g(c.b) } fn main() { f(C(B(1))) }')
+        self.assertEqual(run(src)[0], ["mutation"])
 
 if __name__ == "__main__":
     unittest.main()
